@@ -5,18 +5,18 @@ on:
 jobs:
   bench:
     runs-on: ubuntu-latest
+    strategy: { matrix: { n: [1, 2, 3, 4] } }
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
-      - uses: mlugg/setup-zig@v2
-        with: { version: 0.16.0 }
+      - run: pip install ziglang==0.17.1
       - run: |
           lscpu | grep -E "Model name|Thread|Core|L1d|L2|^CPU\(s\)"
           git worktree add /tmp/old origin/main
           cp -r src /tmp/single && sed -i 's/if (decoder.log2_downscale > 0) 1 else 2/1/' /tmp/single/decoder.zig
-          b() { zig build-lib -target x86_64-linux-gnu.2.28 -mcpu=x86_64_v3 -O ReleaseFast -fcompiler-rt -lc -femit-bin=/tmp/lib$2.a $1/index.zig && cc -O2 -Isrc benchmark/tmp-smt.c -o /tmp/bench_$2 /tmp/lib$2.a -lm -lpthread; }
+          b() { python3 -m ziglang build-lib -target x86_64-linux-gnu.2.28 -mcpu=x86_64_v3 -O ReleaseFast -fcompiler-rt -lc -femit-bin=/tmp/lib$2.a $1/index.zig && cc -O2 -Isrc benchmark/tmp-smt.c -o /tmp/bench_$2 /tmp/lib$2.a -lm -lpthread; }
           b /tmp/old/src old; b /tmp/single single; b src pair
           P=tests/public
-          for t in 1 2 $(nproc); do for r in 1 2 3; do for v in old single pair; do
-            echo "== $v"; N=150 /tmp/bench_$v $t 10 $P/buck-bunny.prores $P/hdr-422.prores $P/buck-bunny-444.prores
+          for t in 1 3 $(nproc); do for r in 1 2 3; do for v in old single pair; do
+            echo "== $v"; N=60 /tmp/bench_$v $t 10 $P/buck-bunny.prores $P/hdr-422.prores $P/buck-bunny-444.prores
           done; done; done
