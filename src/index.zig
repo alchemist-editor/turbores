@@ -48,6 +48,7 @@ comptime {
         @export(&decoder.closeDecoder, .{ .name = "turbores_decoder_destroy" });
         @export(&decoder.decodePacketNative, .{ .name = "turbores_decode" });
         @export(&decoder.setDownscale, .{ .name = "turbores_decoder_set_downscale" });
+        @export(&decoder.setRowsCallback, .{ .name = "turbores_decoder_set_rows_callback" });
         @export(&decoder.getErrorMessagePtr, .{ .name = "turbores_decoder_error_message_ptr" });
         @export(&decoder.getErrorMessageSize, .{ .name = "turbores_decoder_error_message_size" });
 

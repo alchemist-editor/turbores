@@ -350,8 +350,104 @@ done:
     return failures;
 }
 
+typedef struct RowsCopy {
+    // Copies of the frame's planes, filled only from the callback
+    uint16_t *data;
+    // How often each row was reported. Rows are only ever written by the call that reports them, so if every count
+    // ends up at 1, no two calls raced on it.
+    uint8_t *row_counts;
+    uint32_t row_capacity;
+} RowsCopy;
+
+static void copyRows(void *context, TurboresFrame *frame, uint32_t first_row, uint32_t row_count) {
+    RowsCopy *copy = context;
+    const uint32_t format = turbores_frame_pixel_format(frame);
+    const uint32_t width = turbores_frame_coded_width(frame);
+    const uint32_t height = turbores_frame_coded_height(frame);
+    const uint32_t chroma_width = format >= TURBORES_PIXEL_FORMAT_I444 ? width : width / 2;
+    const uint32_t plane_widths[4] = { width, chroma_width, chroma_width, width };
+    const uint32_t plane_count = format == TURBORES_PIXEL_FORMAT_I422AP10 || format >= TURBORES_PIXEL_FORMAT_I444AP10 ? 4 : 3;
+    const uint16_t *source = (const uint16_t *) turbores_frame_data_ptr(frame);
+
+    size_t plane_start = 0;
+    for (uint32_t plane = 0; plane < plane_count; plane++) {
+        const size_t offset = plane_start + (size_t) first_row * plane_widths[plane];
+        memcpy(copy->data + offset, source + offset, (size_t) row_count * plane_widths[plane] * 2);
+        plane_start += (size_t) height * plane_widths[plane];
+    }
+
+    for (uint32_t row = first_row; row < first_row + row_count && row < copy->row_capacity; row++) {
+        copy->row_counts[row]++;
+    }
+}
+
+/*
+ * The rows callback: every row is reported once, and holds its final samples in every plane at that time, at full and
+ * reduced size and when the decoder has to add an opaque alpha plane.
+ */
+static int runRowsCallbackCase(const TestCase *test_case, uint32_t threads) {
+    size_t packet_size;
+    uint8_t *packet = readFile(test_case->packet_path, &packet_size);
+    int failures = 0;
+
+    for (uint32_t variant = 0; variant < 5; variant++) {
+        const uint32_t log2_downscale = variant < 4 ? variant : 0;
+        const int add_alpha = variant == 4;
+        if (add_alpha && test_case->pixel_format != TURBORES_PIXEL_FORMAT_I422P10) {
+            continue;
+        }
+
+        TurboresDecoder *decoder = turbores_decoder_create(
+            threads,
+            test_case->bit_depth,
+            add_alpha ? 1u << TURBORES_PIXEL_FORMAT_I422AP10 : TURBORES_ALL_PIXEL_FORMATS
+        );
+        TurboresFrame *frame = turbores_frame_create();
+        RowsCopy copy = {
+            .data = calloc(1, (size_t) test_case->coded_width * test_case->coded_height * 4 * 2),
+            .row_counts = calloc(1, test_case->coded_height),
+            .row_capacity = test_case->coded_height,
+        };
+
+        turbores_decoder_set_downscale(decoder, log2_downscale);
+        turbores_decoder_set_rows_callback(decoder, copyRows, &copy);
+        int32_t result = turbores_decode(decoder, frame, packet, packet_size);
+
+        int ok = result == 0;
+        for (uint32_t row = 0; row < test_case->coded_height; row++) {
+            ok = ok && copy.row_counts[row] == (row < test_case->coded_height >> log2_downscale ? 1 : 0);
+        }
+        ok = ok && memcmp(copy.data, turbores_frame_data_ptr(frame), turbores_frame_data_size(frame)) == 0;
+
+        // Cleared, it must not be called again
+        turbores_decoder_set_rows_callback(decoder, NULL, NULL);
+        ok = ok && turbores_decode(decoder, frame, packet, packet_size) == 0 && copy.row_counts[0] == 1;
+
+        if (!ok) {
+            fprintf(
+                stderr,
+                "FAILED: %s rows callback (threads %u, 1/%u%s)\n",
+                test_case->name, threads, 1u << log2_downscale, add_alpha ? ", added alpha" : ""
+            );
+            failures++;
+        }
+
+        free(copy.data);
+        free(copy.row_counts);
+        turbores_frame_destroy(frame);
+        turbores_decoder_destroy(decoder);
+    }
+
+    if (failures == 0) {
+        printf("ok - %s rows callback (threads %u)\n", test_case->name, threads);
+    }
+
+    free(packet);
+    return failures;
+}
+
 int main(void) {
-    const uint32_t thread_configs[] = { 0, 4 };
+    const uint32_t thread_configs[] = { 0, 1, 4 };
     int failures = 0;
 
     for (size_t t = 0; t < sizeof(thread_configs) / sizeof(thread_configs[0]); t++) {
@@ -360,6 +456,9 @@ int main(void) {
         }
         for (size_t i = 0; i < sizeof(test_cases) / sizeof(test_cases[0]); i++) {
             failures += runDownscaleCase(&test_cases[i], thread_configs[t]);
+        }
+        for (size_t i = 0; i < sizeof(test_cases) / sizeof(test_cases[0]); i++) {
+            failures += runRowsCallbackCase(&test_cases[i], thread_configs[t]);
         }
     }
 

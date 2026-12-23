@@ -103,6 +103,24 @@ int32_t turbores_decode(
  */
 int32_t turbores_decoder_set_downscale(TurboresDecoder *decoder, uint32_t log2_downscale);
 
+/*
+ * Called with rows of the frame that are fully decoded in every plane, `first_row` and `row_count` in luma rows at the
+ * frame's coded (possibly reduced) size, so the last ones can lie past the visible height.
+ */
+typedef void (*TurboresRowsCallback)(void *context, TurboresFrame *frame, uint32_t first_row, uint32_t row_count);
+
+/*
+ * Sets a callback for the packets that follow that is told about rows as soon as they are decoded, while their samples
+ * are likely still in the CPU's cache; use it to convert or copy a frame without a separate pass over it. Pass a NULL
+ * callback to clear it.
+ *
+ * When a decode succeeds, every row has been reported exactly once by the time turbores_decode returns. When it fails,
+ * any subset of them may have been. Rows are reported in no particular order and from the decoding threads, so several
+ * calls can run at the same time for different rows. All of the frame's properties are valid during the call; the frame
+ * must not be decoded into from it. Must not be called while a decode on this decoder is running.
+ */
+void turbores_decoder_set_rows_callback(TurboresDecoder *decoder, TurboresRowsCallback callback, void *context);
+
 /* Returns a pointer to the UTF-8 error message of the last failed decode, or NULL if there is none. Not terminated. */
 const uint8_t *turbores_decoder_error_message_ptr(TurboresDecoder *decoder);
 

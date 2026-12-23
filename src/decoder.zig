@@ -5,7 +5,6 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const misc = @import("./misc.zig");
 const gpa = misc.gpa;
 const io = misc.io;
@@ -44,6 +43,9 @@ pub const DecodeTaskState = enum(u32) {
     working,
 };
 
+/// Told about rows of the frame as soon as they are decoded; see turbores_decoder_set_rows_callback.
+pub const RowsCallback = *const fn (context: ?*anyopaque, frame: *Frame, first_row: u32, row_count: u32) callconv(.c) void;
+
 pub const Decoder = struct {
     concurrency: u32,
     allowed_output_formats: u32,
@@ -78,6 +80,12 @@ pub const Decoder = struct {
     worker_error: std.atomic.Value(?*worker.WorkerError),
 
     error_message: ?[]const u8,
+
+    rows_callback: ?RowsCallback,
+    rows_callback_context: ?*anyopaque,
+    // For each band of rows the callback is told about, the number of slices still to be decoded. A band is a row of
+    // macroblocks or, for interlaced, that row of both fields. Only filled in while there is a callback.
+    band_slices_left: []std.atomic.Value(u32),
 
     inline fn pixelFormatIsAvailable(self: *Decoder, pixel_format: PixelFormat) bool {
         return (self.allowed_output_formats & (@as(u32, 1) << @intFromEnum(pixel_format))) != 0;
@@ -172,6 +180,10 @@ pub fn createDecoder(concurrency: u32, bit_depth: u32, allowed_output_formats: u
         .worker_error = .init(null),
 
         .error_message = null,
+
+        .rows_callback = null,
+        .rows_callback_context = null,
+        .band_slices_left = &.{},
     };
 
     return result;
@@ -199,6 +211,13 @@ pub fn setDownscale(decoder: *Decoder, log2_downscale: u32) callconv(.c) i32 {
     return 0;
 }
 
+/// Sets (or, with null, clears) the callback for decoded rows. Must not be called while a decode on this decoder is in
+/// progress.
+pub fn setRowsCallback(decoder: *Decoder, callback: ?RowsCallback, context: ?*anyopaque) callconv(.c) void {
+    decoder.rows_callback = callback;
+    decoder.rows_callback_context = context;
+}
+
 pub fn getErrorMessagePtr(decoder: *Decoder) callconv(.c) ?[*]const u8 {
     return if (decoder.error_message) |msg| msg.ptr else null;
 }
@@ -217,6 +236,7 @@ pub fn closeDecoder(decoder: *Decoder) callconv(.c) void {
         gpa.free(picture.slice_offsets);
     }
     gpa.free(decoder.tasks);
+    gpa.free(decoder.band_slices_left);
     gpa.destroy(decoder);
 }
 
@@ -574,6 +594,25 @@ inline fn decodePacketInternal(decoder: *Decoder, frame: *Frame) misc.Convertibl
         frame.visible_height = (frame.visible_height + scale_mask) >> @as(u5, @intCast(log2_downscale));
     }
 
+    if (decoder.rows_callback != null) {
+        const band_count = field_coded_height >> 4;
+        decoder.band_slices_left = try gpa.realloc(decoder.band_slices_left, band_count);
+
+        // Both fields of an interlaced frame are the same width, but each brings its own slice layout
+        var slices_per_band: u32 = 0;
+        for (decoder.pictures[0..picture_count]) |*picture| {
+            slices_per_band += @intCast(picture.slice_info_in_row.len);
+        }
+        for (decoder.band_slices_left) |*slices_left| {
+            slices_left.store(slices_per_band, .monotonic);
+        }
+
+        // The rows handed out must be complete, so the opaque alpha can't be left to one of the tasks
+        if (frame.alpha_bit_depth == -1) {
+            fillOpaqueAlpha(frame);
+        }
+    }
+
     if (decoder.concurrency == 0) {
         // Synchronous, just decode right here right now
         decoder.tasks = try gpa.realloc(decoder.tasks, picture_count);
@@ -779,6 +818,58 @@ pub fn finalizePacketDecoding(decoder: *Decoder) callconv(.c) i32 {
     return 0;
 }
 
+/// Fills the frame's alpha plane with the opaque value.
+fn fillOpaqueAlpha(frame: *Frame) void {
+    const bytes_per_sample = (frame.bit_depth + 7) >> 3;
+    const alpha_size = bytes_per_sample * frame.coded_width * frame.coded_height;
+    const alpha_frame_data: []align(2) u8 = @alignCast(frame.frame_data[frame.frame_data.len - alpha_size ..]);
+
+    switch (frame.bit_depth) {
+        8 => {
+            @memset(alpha_frame_data, 255);
+        },
+        10, 12 => {
+            // @memset would be terribly slow here since it's a two-byte pattern, so do some @memcpy-ing instead
+            const chunk_size = 8192;
+
+            // memset-fill a short initial segment with the byte pattern
+            const shorts = std.mem.bytesAsSlice(u16, alpha_frame_data);
+            const start = shorts[0..@min(chunk_size, shorts.len)];
+            const fill_value = (@as(u16, 1) << @as(u4, @intCast(frame.bit_depth))) - 1;
+            @memset(start, fill_value);
+
+            // Copy the initial segment to fill the rest of the bytes
+            var offset: usize = chunk_size;
+            while (offset + (chunk_size - 1) < shorts.len) : (offset += chunk_size) {
+                const chunk = shorts[offset..][0..chunk_size];
+                @memcpy(chunk, start);
+            }
+
+            // Take care of any remainder
+            if (offset < shorts.len) {
+                const chunk = shorts[offset..];
+                @memcpy(chunk, start[0..chunk.len]);
+            }
+        },
+        else => unreachable,
+    }
+}
+
+/// Counts a decoded slice, and tells the rows callback about the slice's band if it was the last one missing from it.
+inline fn finishSlice(task: *DecodeTask, slice_index: u32) void {
+    const decoder = task.decoder;
+    const callback = decoder.rows_callback orelse return;
+
+    const band = slice_index / @as(u32, @intCast(task.picture.slice_info_in_row.len));
+    // Acquire-release, so that the thread that finishes the band sees the rows all the others wrote
+    if (decoder.band_slices_left[band].fetchSub(1, .acq_rel) != 1) {
+        return;
+    }
+
+    const band_height = (@as(u32, 16) << task.picture.row_stride_shift) >> @as(u5, @intCast(decoder.log2_downscale));
+    callback(decoder.rows_callback_context, task.frame, band * band_height, band_height);
+}
+
 pub fn executeDecodeTask(task: *DecodeTask) !void {
     const decoder = task.decoder;
     const frame = task.frame;
@@ -842,46 +933,17 @@ pub fn executeDecodeTask(task: *DecodeTask) !void {
         &.{};
     defer gpa.free(alpha_scratch);
 
-    if (frame.alpha_bit_depth == -1 and &decoder.tasks[decoder.tasks.len - 1] == task) {
+    if (frame.alpha_bit_depth == -1 and decoder.rows_callback == null and &decoder.tasks[decoder.tasks.len - 1] == task) {
         // We need to fill the alpha data with the opaque value. This only need to be done once, so arbitrarily, we
         // delegate this job to the last decode task (in the assumption that it usually has the least work to do).
-        switch (frame.bit_depth) {
-            8 => {
-                @memset(alpha_frame_data, 255);
-            },
-            10, 12 => {
-                // @memset would be terribly slow here since it's a two-byte pattern, so do some @memcpy-ing instead
-                const chunk_size = 8192;
-
-                // memset-fill a short initial segment with the byte pattern
-                const shorts = std.mem.bytesAsSlice(u16, alpha_frame_data);
-                const start = shorts[0..@min(chunk_size, shorts.len)];
-                const fill_value = (@as(u16, 1) << @as(u4, @intCast(frame.bit_depth))) - 1;
-                @memset(start, fill_value);
-
-                // Copy the initial segment to fill the rest of the bytes
-                var offset: usize = chunk_size;
-                while (offset + (chunk_size - 1) < shorts.len) : (offset += chunk_size) {
-                    const chunk = shorts[offset..][0..chunk_size];
-                    @memcpy(chunk, start);
-                }
-
-                // Take care of any remainder
-                if (offset < shorts.len) {
-                    const chunk = shorts[offset..];
-                    @memcpy(chunk, start[0..chunk.len]);
-                }
-            },
-            else => unreachable,
-        }
+        fillOpaqueAlpha(frame);
     }
 
     // Grab slice pairs from the picture's shared cursor until it's drained
     while (true) {
-        // x64 processors typically have SMT, so doing two slices per thread at once is actually quite bad for the
-        // L1 cache. Therefore, simply do one slice at once - this was measured to be faster.
+        // Two slices are entropy-decoded interleaved, which keeps the CPU busy while either bit stream waits on itself.
         // Reduced-resolution decoding only has a single-slice path.
-        const step_size: u32 = if (builtin.cpu.arch == .x86_64 or decoder.log2_downscale > 0) 1 else 2;
+        const step_size: u32 = if (decoder.log2_downscale > 0) 1 else 2;
 
         const base = picture.next_slice_index.fetchAdd(step_size, .monotonic);
         if (base >= slice_count) {
@@ -889,7 +951,7 @@ pub fn executeDecodeTask(task: *DecodeTask) !void {
         }
 
         if (step_size == 1 or base + 1 == slice_count) {
-            // Only a single slice left; decode it on its own
+            // Reduced-resolution, or only a single slice left; decode it on its own
             reader.pos = picture.slice_offsets[base];
             const header = try parseSliceHeader(task, &reader, base);
 
@@ -907,6 +969,7 @@ pub fn executeDecodeTask(task: *DecodeTask) !void {
                     bytes_per_sample,
                     row_stride_shift,
                 );
+                finishSlice(task, base);
                 continue;
             }
 
@@ -1002,6 +1065,7 @@ pub fn executeDecodeTask(task: *DecodeTask) !void {
                 }
             }
 
+            finishSlice(task, base);
             if (step_size == 1) {
                 continue;
             } else {
@@ -1200,6 +1264,9 @@ pub fn executeDecodeTask(task: *DecodeTask) !void {
                 else => unreachable,
             }
         }
+
+        finishSlice(task, base);
+        finishSlice(task, base + 1);
     }
 }
 
@@ -1896,15 +1963,15 @@ noinline fn transformAndStoreSliceDataBaked(
 
                     // Top half
                     const result_1 = idct8x8(
-                        slice_data[(j << 6)..][0..64].*,
-                        scaling_matrix_vec.*,
+                        slice_data[(j << 6)..][0..64],
+                        scaling_matrix_vec,
                         dc_offset,
                         max_value,
                         ElementType,
                     );
                     const result_3 = idct8x8(
-                        slice_data[(j << 6) + 128 ..][0..64].*,
-                        scaling_matrix_vec.*,
+                        slice_data[(j << 6) + 128 ..][0..64],
+                        scaling_matrix_vec,
                         dc_offset,
                         max_value,
                         ElementType,
@@ -1922,15 +1989,15 @@ noinline fn transformAndStoreSliceDataBaked(
 
                     // Bottom half
                     const result_2 = idct8x8(
-                        slice_data[(j << 6) + 64 ..][0..64].*,
-                        scaling_matrix_vec.*,
+                        slice_data[(j << 6) + 64 ..][0..64],
+                        scaling_matrix_vec,
                         dc_offset,
                         max_value,
                         ElementType,
                     );
                     const result_4 = idct8x8(
-                        slice_data[(j << 6) + 192 ..][0..64].*,
-                        scaling_matrix_vec.*,
+                        slice_data[(j << 6) + 192 ..][0..64],
+                        scaling_matrix_vec,
                         dc_offset,
                         max_value,
                         ElementType,
@@ -1954,15 +2021,15 @@ noinline fn transformAndStoreSliceDataBaked(
 
                     // Top
                     const result_1 = idct8x8(
-                        slice_data[(j << 6)..][0..64].*,
-                        scaling_matrix_vec.*,
+                        slice_data[(j << 6)..][0..64],
+                        scaling_matrix_vec,
                         dc_offset,
                         max_value,
                         ElementType,
                     );
                     const result_3 = idct8x8(
-                        slice_data[(j << 6) + 128 ..][0..64].*,
-                        scaling_matrix_vec.*,
+                        slice_data[(j << 6) + 128 ..][0..64],
+                        scaling_matrix_vec,
                         dc_offset,
                         max_value,
                         ElementType,
@@ -1980,15 +2047,15 @@ noinline fn transformAndStoreSliceDataBaked(
 
                     // Bottom
                     const result_2 = idct8x8(
-                        slice_data[(j << 6) + 64 ..][0..64].*,
-                        scaling_matrix_vec.*,
+                        slice_data[(j << 6) + 64 ..][0..64],
+                        scaling_matrix_vec,
                         dc_offset,
                         max_value,
                         ElementType,
                     );
                     const result_4 = idct8x8(
-                        slice_data[(j << 6) + 192 ..][0..64].*,
-                        scaling_matrix_vec.*,
+                        slice_data[(j << 6) + 192 ..][0..64],
+                        scaling_matrix_vec,
                         dc_offset,
                         max_value,
                         ElementType,
@@ -2012,8 +2079,8 @@ noinline fn transformAndStoreSliceDataBaked(
 
                     // Top-left
                     const result_1 = idct8x8(
-                        slice_data[(j << 6)..][0..64].*,
-                        scaling_matrix_vec.*,
+                        slice_data[(j << 6)..][0..64],
+                        scaling_matrix_vec,
                         dc_offset,
                         max_value,
                         ElementType,
@@ -2029,8 +2096,8 @@ noinline fn transformAndStoreSliceDataBaked(
 
                     // Top-right or bottom-left
                     const result_2 = idct8x8(
-                        slice_data[(j << 6) + 64 ..][0..64].*,
-                        scaling_matrix_vec.*,
+                        slice_data[(j << 6) + 64 ..][0..64],
+                        scaling_matrix_vec,
                         dc_offset,
                         max_value,
                         ElementType,
@@ -2046,8 +2113,8 @@ noinline fn transformAndStoreSliceDataBaked(
 
                     // Bottom-left or top-right
                     const result_3 = idct8x8(
-                        slice_data[(j << 6) + 128 ..][0..64].*,
-                        scaling_matrix_vec.*,
+                        slice_data[(j << 6) + 128 ..][0..64],
+                        scaling_matrix_vec,
                         dc_offset,
                         max_value,
                         ElementType,
@@ -2063,8 +2130,8 @@ noinline fn transformAndStoreSliceDataBaked(
 
                     // Bottom-right
                     const result_4 = idct8x8(
-                        slice_data[(j << 6) + 192 ..][0..64].*,
-                        scaling_matrix_vec.*,
+                        slice_data[(j << 6) + 192 ..][0..64],
+                        scaling_matrix_vec,
                         dc_offset,
                         max_value,
                         ElementType,
@@ -2094,8 +2161,8 @@ noinline fn transformAndStoreSliceDataBaked(
 
                     // Top half
                     const result_t = idct8x8(
-                        slice_data[(j << 6)..][0..64].*,
-                        scaling_matrix_vec.*,
+                        slice_data[(j << 6)..][0..64],
+                        scaling_matrix_vec,
                         dc_offset,
                         max_value,
                         ElementType,
@@ -2111,8 +2178,8 @@ noinline fn transformAndStoreSliceDataBaked(
 
                     // Bottom half
                     const result_b = idct8x8(
-                        slice_data[(j << 6) + 64 ..][0..64].*,
-                        scaling_matrix_vec.*,
+                        slice_data[(j << 6) + 64 ..][0..64],
+                        scaling_matrix_vec,
                         dc_offset,
                         max_value,
                         ElementType,
@@ -2134,8 +2201,8 @@ noinline fn transformAndStoreSliceDataBaked(
 
                     // Top
                     const result_t = idct8x8(
-                        slice_data[(j << 6)..][0..64].*,
-                        scaling_matrix_vec.*,
+                        slice_data[(j << 6)..][0..64],
+                        scaling_matrix_vec,
                         dc_offset,
                         max_value,
                         ElementType,
@@ -2151,8 +2218,8 @@ noinline fn transformAndStoreSliceDataBaked(
 
                     // Bottom
                     const result_b = idct8x8(
-                        slice_data[(j << 6) + 64 ..][0..64].*,
-                        scaling_matrix_vec.*,
+                        slice_data[(j << 6) + 64 ..][0..64],
+                        scaling_matrix_vec,
                         dc_offset,
                         max_value,
                         ElementType,
@@ -2174,8 +2241,8 @@ noinline fn transformAndStoreSliceDataBaked(
 
                     // Top
                     const result_t = idct8x8(
-                        slice_data[(j << 6)..][0..64].*,
-                        scaling_matrix_vec.*,
+                        slice_data[(j << 6)..][0..64],
+                        scaling_matrix_vec,
                         dc_offset,
                         max_value,
                         ElementType,
@@ -2191,8 +2258,8 @@ noinline fn transformAndStoreSliceDataBaked(
 
                     // Bottom
                     const result_b = idct8x8(
-                        slice_data[(j << 6) + 64 ..][0..64].*,
-                        scaling_matrix_vec.*,
+                        slice_data[(j << 6) + 64 ..][0..64],
+                        scaling_matrix_vec,
                         dc_offset,
                         max_value,
                         ElementType,
@@ -2349,20 +2416,24 @@ fn IdctReturnValue(ElementType: type) type {
 }
 
 inline fn idct8x8(
-    block: [64]Coefficient,
-    scaling_matrix: @Vector(64, f32),
+    block: *const [64]Coefficient,
+    scaling_matrix: *const @Vector(64, f32),
     dc_offset: f32,
     max_value: u16,
     ElementType: type,
 ) IdctReturnValue(ElementType) {
     comptime std.debug.assert(ElementType == u8 or ElementType == u16);
 
-    const Vec = @Vector(64, f32);
-    var float_vec: Vec = @floatFromInt(@as(@Vector(64, Coefficient), block));
-    float_vec *= scaling_matrix;
-    float_vec[0] += dc_offset; // Add the DC dequant offset (already pre-scaled)
+    // Row by row, never through one 64-lane vector: LLVM lowered the bitcast from that vector to these rows by moving
+    // half of the transpose's elements through general-purpose registers, which cost x86-64 a third of the transform.
+    const scaling_rows: *const [8]V8 = @ptrCast(scaling_matrix);
+    var rows: [8]V8 = undefined;
+    inline for (0..8) |r| {
+        const levels: @Vector(8, Coefficient) = block[r * 8 ..][0..8].*;
+        rows[r] = @as(V8, @floatFromInt(levels)) * scaling_rows[r];
+    }
+    rows[0] += V8{ dc_offset, 0, 0, 0, 0, 0, 0, 0 }; // Add the DC dequant offset (already pre-scaled)
 
-    var rows: [8]V8 = @bitCast(float_vec);
     rows = idctColumns(rows);
     rows = transposeRows(rows);
     rows = idctColumns(rows);
