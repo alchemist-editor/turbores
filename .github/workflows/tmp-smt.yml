@@ -17,6 +17,6 @@ jobs:
           b() { zig build-lib -target x86_64-linux-gnu.2.28 -mcpu=x86_64_v3 -O ReleaseFast -fcompiler-rt -lc -femit-bin=/tmp/lib$2.a $1/index.zig && cc -O2 -Isrc benchmark/tmp-smt.c -o /tmp/bench_$2 /tmp/lib$2.a -lm -lpthread; }
           b /tmp/old/src old; b /tmp/single single; b src pair
           P=tests/public
-          for t in 1 $(nproc); do for r in 1 2 3; do for v in old single pair; do
+          for t in 1 2 $(nproc); do for r in 1 2 3; do for v in old single pair; do
             echo "== $v"; N=150 /tmp/bench_$v $t 10 $P/buck-bunny.prores $P/hdr-422.prores $P/buck-bunny-444.prores
           done; done; done

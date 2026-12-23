@@ -1066,7 +1066,11 @@ pub fn executeDecodeTask(task: *DecodeTask) !void {
             }
 
             finishSlice(task, base);
-            break; // Only the last slice of a picture is ever left over
+            if (step_size == 1) {
+                continue;
+            } else {
+                break;
+            }
         }
 
         reader.pos = picture.slice_offsets[base];
